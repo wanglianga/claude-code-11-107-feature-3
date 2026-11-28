@@ -71,10 +71,21 @@ detail = c.get(f"/api/sessions/{s['id']}").json()
 check("本轮结束且顾客无未收", detail["rounds"][0]["status"] == "ended"
       and detail["not_received_count"] == 0, f"sim_now={detail['sim_now']}")
 
-print("== 6. 关桌结账 ==")
+print("== 6. 分账结清（新增能力：整数分账单 + 本人确认 + 模拟支付）后关桌 ==")
+bill = c.get(f"/api/sessions/{s['id']}/billing").json()
+total = bill["total_cents"]  # XH01 4800 + JD02 2600 = 7400 分
+diner = c.post(f"/api/sessions/{s['id']}/billing/diners", json={"name": "顾客甲"}).json()
+r = c.post(f"/api/sessions/{s['id']}/billing/plans", json={"method": "split"})
+check("平分方案守恒", r.status_code == 200
+      and sum(x["amount_cents"] for x in r.json()["shares"]) == total)
+c.post(f"/api/sessions/{s['id']}/billing/confirm", json={"diner_token": diner["token"]})
+r = c.post(f"/api/sessions/{s['id']}/billing/pay", json={
+    "diner_token": diner["token"], "mode": "success", "request_no": "SMOKE-PAY-1"})
+check("模拟支付成功", r.status_code == 200 and r.json()["status"] == "succeeded")
 mgr = login("manager")
 r = c.post(f"/api/sessions/{s['id']}/close", headers=mgr)
-check("全部轮次结束后可关桌", r.status_code == 200 and r.json()["status"] == "ended")
+check("全部轮次结束且分账结清后可关桌",
+      r.status_code == 200 and r.json()["status"] == "ended", r.text[:120])
 
 print("== 7. 旧桌次晚到回执被拒 ==")
 r = c.post("/api/runner/handover", json={"item_ids": [hot_id]}, headers=login("runner_b"))

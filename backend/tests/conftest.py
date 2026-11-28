@@ -11,6 +11,14 @@ from app.seed import seed  # noqa: E402
 from app.main import app  # noqa: E402
 
 TABLES = [
+    "billing_gateway_txns",
+    "billing_refunds",
+    "billing_payments",
+    "billing_confirmations",
+    "billing_claims",
+    "billing_shares",
+    "billing_plans",
+    "billing_diners",
     "idempotency_records",
     "event_log",
     "disposal_tasks",

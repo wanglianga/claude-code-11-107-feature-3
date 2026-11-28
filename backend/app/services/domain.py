@@ -93,10 +93,9 @@ def available(dish: Dish) -> int:
 # ---------------- 顾客侧 ----------------
 
 def create_session(db, physical_table_no: str, ts: int) -> DiningSession:
-    total = db.query(DiningSession).count()
-    code = f"T-{1001 + total}"
+    # 先插入取得 SERIAL 主键，再由主键派生稳定桌次号，避免 count() 在并发下重号
     session = DiningSession(
-        code=code,
+        code="PENDING",
         physical_table_no=physical_table_no,
         status="active",
         next_line_no=1,
@@ -104,8 +103,9 @@ def create_session(db, physical_table_no: str, ts: int) -> DiningSession:
     )
     db.add(session)
     db.flush()
+    session.code = f"T-{1000 + session.id}"
     log_event(db, ts, "session.created", "customer", session.id,
-              {"code": code, "physical_table_no": physical_table_no})
+              {"code": session.code, "physical_table_no": physical_table_no})
     return session
 
 
@@ -190,7 +190,17 @@ def confirm_order(db, session_id: int, payload: dict, ts: int) -> OrderRound:
         log_event(db, ts, "order.confirmed", "customer", session.id,
                   {"round": round_no, "line_no": line_no, "dish": dish.code, "qty": l["qty"]})
     db.flush()
+    _billing_sync(db, session.id, ts)
     return rnd
+
+
+def _billing_sync(db, session_id: int, ts: int):
+    """账单内容变化后联动分账：登记取消份退款并失效过期同意（延迟导入避免循环依赖）。"""
+    try:
+        from . import billing
+        billing.after_bill_mutation(db, session_id, ts)
+    except Exception as exc:  # pragma: no cover - 分账联动不应阻断核心下单
+        log_event(db, ts, "billing.sync_failed", "system", session_id, {"error": str(exc)})
 
 
 def cancel_line(db, line_id: int, ts: int) -> OrderLine:
@@ -219,6 +229,7 @@ def cancel_line(db, line_id: int, ts: int) -> OrderLine:
               {"line_no": line.line_no, "released": len(items)})
     _release_held(db, line.round_id)
     _maybe_end_round(db, line.round_id, ts)
+    _billing_sync(db, line.session_id, ts)
     return line
 
 
@@ -252,6 +263,7 @@ def reduce_line(db, line_id: int, new_qty: int, ts: int) -> OrderLine:
     if new_qty == 0:
         line.status = "cancelled"
         _maybe_end_round(db, line.round_id, ts)
+    _billing_sync(db, line.session_id, ts)
     return line
 
 
@@ -293,6 +305,7 @@ def withdraw_line(db, line_id: int, staff: Staff, ts: int) -> dict:
               {"line_no": line.line_no, "released": released, "disposed": disposed})
     _release_held(db, line.round_id)
     _maybe_end_round(db, line.round_id, ts)
+    _billing_sync(db, line.session_id, ts)
     return {"released": released, "disposed": disposed}
 
 
@@ -543,6 +556,9 @@ def end_session(db, session_id: int, ts: int) -> DiningSession:
         raise DomainError(409, "该桌次还没有任何点单轮次")
     if any(r.status != "ended" for r in rounds):
         raise DomainError(409, "仍有轮次未结束（存在未送达或未确认处置的菜），不能结账关桌")
+    # 分账结清守卫：金额分完、本人确认、全部付清、无结果未知的付款/退款
+    from . import billing
+    billing.assert_settled_before_close(db, session_id)
     session.status = "ended"
     session.ended_at = ts
     log_event(db, ts, "session.ended", "manager", session.id, {"code": session.code})

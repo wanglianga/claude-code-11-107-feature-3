@@ -157,3 +157,125 @@ def disposal_out(db, t: DisposalTask) -> dict:
         "confirmed_by": confirmer.name if confirmer else None,
         "note": t.note,
     }
+
+
+# ---------------- 分账 / 付款 / 退款 ----------------
+
+def diner_out(d) -> dict:
+    return {
+        "id": d.id,
+        "seq": d.seq,
+        "name": d.name,
+        "token": d.token,  # 虚构系统：顾客页凭此 token 做本人操作
+        "left": d.left_at is not None,
+    }
+
+
+def plan_out(db, plan) -> dict:
+    from .models import PlanClaim, PlanShare, Diner
+    shares = db.scalars(select(PlanShare).where(PlanShare.plan_id == plan.id)).all()
+    claims = db.scalars(select(PlanClaim).where(PlanClaim.plan_id == plan.id)).all()
+    share_list = []
+    for s in shares:
+        d = db.get(Diner, s.diner_id)
+        share_list.append({
+            "diner_id": s.diner_id,
+            "diner_seq": d.seq,
+            "diner_name": d.name,
+            "amount_cents": s.amount_cents,
+        })
+    claim_list = []
+    for c in claims:
+        d = db.get(Diner, c.diner_id)
+        line = db.get(OrderLine, c.line_id)
+        claim_list.append({
+            "line_id": c.line_id,
+            "line_no": line.line_no,
+            "portion_seq": c.portion_seq,
+            "diner_id": c.diner_id,
+            "diner_name": d.name,
+            "unit_price": c.unit_price,
+        })
+    return {
+        "id": plan.id,
+        "version": plan.version,
+        "method": plan.method,
+        "status": plan.status,
+        "total_cents": plan.total_cents,
+        "bill_fingerprint": plan.bill_fingerprint,
+        "shares": sorted(share_list, key=lambda x: x["diner_seq"]),
+        "claims": claim_list,
+    }
+
+
+def refund_out(db, r) -> dict:
+    from .models import Diner
+    diner = db.get(Diner, r.diner_id) if r.diner_id else None
+    line = db.get(OrderLine, r.line_id)
+    return {
+        "id": r.id,
+        "request_no": r.request_no,
+        "line_no": line.line_no,
+        "portion_seq": r.portion_seq,
+        "amount_cents": r.amount_cents,
+        "status": r.status,  # unknown 不算已退 / succeeded / failed
+        "gateway_txn": r.gateway_txn,
+        "diner_name": diner.name if diner else None,
+        "reason": r.reason,
+        "created_at": r.created_at,
+        "settled_at": r.settled_at,
+    }
+
+
+def billing_board(db, session) -> dict:
+    """分账收银台聚合视图：账单行 + 参与者 + 最新方案 + 每人结清状态 + 退款。"""
+    from .models import Diner as DinerModel, PlanClaim, Refund, SplitPlan
+    from .services import billing
+
+    lines = billing.billable_lines(db, session.id)
+    bill = []
+    for line, billable_qty in lines:
+        seqs = billing.billable_portion_seqs(db, line)
+        portions = [{"portion_seq": seq, "line_id": line.id, "line_no": line.line_no}
+                    for seq in seqs]
+        bill.append({
+            "line_id": line.id,
+            "line_no": line.line_no,
+            "dish_code": line.dish_code,
+            "dish_name": line.dish_name_snapshot,
+            "spec_text": line.spec_text,
+            "unit_price": line.unit_price,
+            "qty": billable_qty,
+            "original_qty": line.original_qty,
+            "line_total": line.unit_price * billable_qty,
+            "portions": portions,
+        })
+
+    diners = db.scalars(select(DinerModel).where(
+        DinerModel.session_id == session.id).order_by(DinerModel.seq)).all()
+    plan = db.scalar(select(SplitPlan).where(
+        SplitPlan.session_id == session.id).order_by(SplitPlan.version.desc()).limit(1))
+    # 给每行份附上当前方案的认领主
+    claimant_map = {}
+    if plan is not None:
+        for c in db.scalars(select(PlanClaim).where(PlanClaim.plan_id == plan.id)).all():
+            claimant_map[(c.line_id, c.portion_seq)] = db.get(DinerModel, c.diner_id).name
+    for b in bill:
+        for p in b["portions"]:
+            p["claimant"] = claimant_map.get((p["line_id"], p["portion_seq"]))
+
+    refunds = db.scalars(select(Refund).where(
+        Refund.session_id == session.id).order_by(Refund.id)).all()
+    settlement = billing.settlement_view(db, session.id)
+    return {
+        "session_id": session.id,
+        "session_code": session.code,
+        "session_status": session.status,
+        "total_cents": billing.bill_total(db, session.id),
+        "bill_fingerprint": billing.bill_fingerprint(db, session.id),
+        "bill_lines": bill,
+        "diners": [diner_out(d) for d in diners],
+        "plan": plan_out(db, plan) if plan else None,
+        "settlement": settlement,
+        "refunds": [refund_out(db, r) for r in refunds],
+    }

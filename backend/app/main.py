@@ -18,15 +18,21 @@ from .models import (
 from .schemas import (
     AdvanceIn,
     ConfirmIn,
+    DinerIn,
+    DinerTokenIn,
     DisposalConfirmIn,
     ItemIdsIn,
     LoginIn,
     ModifyLineIn,
+    PayIn,
+    PlanIn,
+    QueryPayIn,
+    QueryRefundIn,
     SessionIn,
 )
 from .security import current_staff, issue_token
 from .seed import seed
-from .services import domain
+from .services import domain, billing
 from .services.domain import DomainError, idem_get, idem_put
 
 app = FastAPI(
@@ -382,6 +388,135 @@ def close_session(session_id: int, staff=Depends(current_staff), db=Depends(get_
         raise HTTPException(e.status_code, e.detail)
     db.commit()
     return serializers.session_out(db, s, get_now(db))
+
+
+# ---------------- 顾客：分账 / 确认 / 付款 / 退款 ----------------
+
+@app.post("/api/sessions/{session_id}/billing/diners", tags=["billing"])
+def add_diner(session_id: int, body: DinerIn, db=Depends(get_db),
+              idempotency_key: str | None = Header(default=None)):
+    scope = f"billing:session:{session_id}"
+    cached = idem_get(db, idempotency_key, scope)
+    if cached:
+        return cached[1]
+    try:
+        d = billing.add_diner(db, session_id, body.name, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    out = serializers.diner_out(d)
+    idem_put(db, idempotency_key, scope, 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.get("/api/sessions/{session_id}/billing", tags=["billing"])
+def get_billing(session_id: int, db=Depends(get_db)):
+    s = db.get(DiningSession, session_id)
+    if s is None:
+        raise HTTPException(404, "桌次不存在")
+    return serializers.billing_board(db, s)
+
+
+@app.post("/api/sessions/{session_id}/billing/plans", tags=["billing"])
+def create_plan(session_id: int, body: PlanIn, db=Depends(get_db),
+                idempotency_key: str | None = Header(default=None)):
+    scope = f"billing:session:{session_id}"
+    cached = idem_get(db, idempotency_key, scope)
+    if cached:
+        return cached[1]
+    try:
+        plan = billing.create_plan(
+            db, session_id, body.method,
+            [c.model_dump() for c in body.claims], get_now(db),
+        )
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    out = serializers.plan_out(db, plan)
+    idem_put(db, idempotency_key, scope, 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.post("/api/sessions/{session_id}/billing/confirm", tags=["billing"])
+def confirm_share(session_id: int, body: DinerTokenIn, db=Depends(get_db)):
+    try:
+        conf = billing.confirm_share(db, session_id, body.diner_token, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return {
+        "diner_id": conf.diner_id, "plan_id": conf.plan_id,
+        "amount_cents": conf.amount_cents, "status": conf.status,
+        "dependency_fingerprint": conf.dependency_fingerprint,
+    }
+
+
+@app.post("/api/sessions/{session_id}/billing/revoke", tags=["billing"])
+def revoke_confirmation(session_id: int, body: DinerTokenIn, db=Depends(get_db)):
+    try:
+        out = billing.revoke_confirmation(db, session_id, body.diner_token, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return out
+
+
+@app.post("/api/sessions/{session_id}/billing/pay", tags=["billing"])
+def pay(session_id: int, body: PayIn, db=Depends(get_db),
+        idempotency_key: str | None = Header(default=None)):
+    scope = f"billing:session:{session_id}"
+    cached = idem_get(db, idempotency_key, scope)
+    if cached:
+        return cached[1]
+    try:
+        p = billing.pay(db, session_id, body.diner_token, body.mode,
+                        body.request_no, get_now(db), amount=body.amount_cents,
+                        idem_key=idempotency_key)
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    out = {
+        "request_no": p.request_no, "amount_cents": p.amount_cents,
+        "status": p.status, "gateway_txn": p.gateway_txn,
+        "hint": "结果未知(pending)时请用同一原请求号调用查询接口，切勿重复发起",
+    }
+    idem_put(db, idempotency_key, scope, 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.post("/api/sessions/{session_id}/billing/pay/query", tags=["billing"])
+def query_pay(session_id: int, body: QueryPayIn, db=Depends(get_db)):
+    try:
+        p = billing.query_payment(db, session_id, body.diner_token,
+                                  body.request_no, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return {
+        "request_no": p.request_no, "amount_cents": p.amount_cents,
+        "status": p.status, "gateway_txn": p.gateway_txn,
+    }
+
+
+@app.get("/api/sessions/{session_id}/billing/refunds", tags=["billing"])
+def list_refunds(session_id: int, db=Depends(get_db)):
+    from .models import Refund
+    if db.get(DiningSession, session_id) is None:
+        raise HTTPException(404, "桌次不存在")
+    rows = db.scalars(select(Refund).where(
+        Refund.session_id == session_id).order_by(Refund.id)).all()
+    return [serializers.refund_out(db, r) for r in rows]
+
+
+@app.post("/api/sessions/{session_id}/billing/refunds/query", tags=["billing"])
+def query_refund(session_id: int, body: QueryRefundIn, db=Depends(get_db)):
+    # 退款事实据实查询落账；unknown 未经查询确认前一律不计入已退
+    try:
+        r = billing.query_refund(db, session_id, body.request_no, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    db.commit()
+    return serializers.refund_out(db, r)
 
 
 @app.get("/api/health", tags=["ops"])

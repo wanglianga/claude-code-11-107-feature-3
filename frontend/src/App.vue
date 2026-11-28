@@ -3,6 +3,7 @@
     <nav class="topbar">
       <span class="brand">🍜 堂食协作平台</span>
       <router-link to="/customer">顾客确认页</router-link>
+      <router-link to="/billing">分账收银台</router-link>
       <router-link to="/kitchen">厨房屏</router-link>
       <router-link to="/runner">传菜屏</router-link>
       <router-link to="/manager">管理台（模拟器）</router-link>
